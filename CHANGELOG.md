@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.93.3]
+
+* Fix hangs in the "Use implicit message sending" refactoring by scanning past line comments that end in a period
+* Fix the "Use implicit message sending" refactoring to parse multiline message arguments correctly
+* Fix the "Use implicit message sending" refactoring to preserve existing `as` aliases when updating `uses/2` directives
+* Fix the "Use implicit message sending" refactoring to skip variable receivers or variable messages
+* Fix using the "Use implicit message sending" refactoring with ground parametric receivers such as `uuid(atom)`
+
 ## [0.93.2]
 
 * Fix the SVG viewer to load the CSS stylesheet referenced by the SVG files

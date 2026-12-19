@@ -1728,13 +1728,15 @@ export class LogtalkDocumentFormattingEditProvider implements DocumentFormatting
       return '\t' + directiveText;
     }
 
-    const listContent = listMatch[1].trim();
-    if (!listContent) {
+    const elements = ArgumentUtils.parseArguments(listMatch[1]);
+    return this.formatUses2DirectiveWithElements(document, objectName, elements);
+  }
+
+  public formatUses2DirectiveWithElements(document: TextDocument, objectName: string, elements: string[]): string {
+    if (elements.length === 0) {
       // Empty list case
       return '\t:- uses(' + objectName + ', []).';
     }
-
-    const elements = ArgumentUtils.parseArguments(listContent);
 
     // Get the ruler and tab size settings
     const { rulerLength, tabSize } = this.rulerAndTabSettings(document);

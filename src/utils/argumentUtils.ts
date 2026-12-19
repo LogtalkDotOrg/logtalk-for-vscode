@@ -5,6 +5,16 @@
  */
 export class ArgumentUtils {
 
+  static stripLineComment(line: string): string {
+    if (!line.includes('%')) {
+      return line;
+    }
+
+    // Match character codes and quoted text before looking for a comment marker.
+    return line.replace(/0'(?:\\.|.)|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|%.*$/g,
+      token => token.startsWith('%') ? '' : token);
+  }
+
   /**
    * Parse arguments from a string, handling nested parentheses, brackets, braces, and commas
    * @param argsText The text containing the arguments (without outer parentheses)

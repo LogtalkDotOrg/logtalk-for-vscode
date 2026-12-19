@@ -422,7 +422,7 @@ To add a declaration for a local predicate (or non-terminal), right-click on the
 
 #### Replace explicit message sending goals with implicit message sending
 
-To replace explicit message sending goals with implicit message sending goals by adding a `uses/2` directive, right-click on the entity name in an explicit message sending goal (in a clause or grammar rule) and select the "Use implicit message sending" context menu item. All explicit message sending goals in the entity are replaced with a `uses/2` directive. If there's already a `uses/2` directive for the selected entity, the predicate/non-terminal indicators are added to the existing directive. Currently, only messages to non-parametric entities are supported. Note that this refactoring operation can introduce a compilation error if an explicit message sending goal is used to avoid a clash with a local predicate.
+To replace explicit message sending goals with implicit message sending goals, right-click on the receiver in a clause or grammar rule and select "Use implicit message sending". The refactoring converts calls to the selected receiver within the enclosing entity and adds their predicate or non-terminal indicators to a new or existing `uses/2` directive. Receivers can be unquoted atoms or ground parametric objects such as `uuid(atom)`. The refactoring skips variable messages and receivers that contain variables. It can introduce a compilation error if an explicit message sending goal is used to avoid a clash with a local predicate or to avoid clashes between messages to different parameterizations of the same object.
 
 #### Directive refactoring
 

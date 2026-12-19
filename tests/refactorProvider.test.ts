@@ -569,6 +569,54 @@ suite('LogtalkRefactorProvider Test Suite', () => {
 
   // Tests for "Use implicit message sending" refactoring
 
+  test('findExplicitMessageSendingOccurrences - a comment ending in a period does not end a clause', () => {
+    const lines = [
+      ':- object(example).',
+      '\trun(X, L) :-',
+      '\t\t% Find a list member with list::member(X, L).',
+      '\t\tlist::member(X, L).',
+      '\titems --> % Parse the items.',
+      '\t\tlist::items. % End of the rule.',
+      ':- end_object.'
+    ];
+    let reads = 0;
+    const document = {
+      lineCount: lines.length,
+      lineAt: (line: number) => {
+        assert.ok(++reads < lines.length * 20, `Scan failed to advance past line ${line + 1}`);
+        return { text: lines[line] };
+      }
+    } as vscode.TextDocument;
+
+    const range = new vscode.Range(0, 0, lines.length - 1, lines[lines.length - 1].length);
+    const occurrences = (refactorProvider as any).findExplicitMessageSendingOccurrences(document, 'list', range);
+
+    assert.deepStrictEqual((refactorProvider as any).extractMessageIndicators(occurrences), ['member/2', 'items//0']);
+  });
+
+  test('detectExplicitMessageSending - skips variable receivers and messages', async () => {
+    const lines = [
+      ':- object(example).',
+      '\trun(Worker2, _worker_2, Goal2) :-',
+      '\t\tWorker2::do_task_9,',
+      '\t\t_worker_2::do_task_9,',
+      '\t\tworker_2::Goal2,',
+      '\t\tworker_2::do_task_9.',
+      ':- end_object.'
+    ];
+    const document = await vscode.workspace.openTextDocument({ language: 'logtalk', content: lines.join('\n') });
+
+    const provider = refactorProvider as any;
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(2, 2, 2, 2)), null);
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(3, 3, 3, 11)), null);
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(4, 2, 4, 2)), null);
+    const staticSend = provider.detectExplicitMessageSending(document, new vscode.Selection(5, 2, 5, 10));
+    assert.strictEqual(staticSend?.entityName, 'worker_2');
+
+    assert.deepStrictEqual(provider.findExplicitMessageSendingOccurrences(document, 'Worker2', staticSend.entityRange), []);
+    assert.deepStrictEqual(provider.findExplicitMessageSendingOccurrences(document, '_worker_2', staticSend.entityRange), []);
+  });
+
   test('extractMessageIndicators - predicate in clause', () => {
     const refactorProvider = new LogtalkRefactorProvider();
 
@@ -618,27 +666,240 @@ suite('LogtalkRefactorProvider Test Suite', () => {
     assert.strictEqual(indicators[3], 'letter//0');
   });
 
-  test('formatUsesDirective - single indicator', () => {
-    const refactorProvider = new LogtalkRefactorProvider();
+  test('useImplicitMessageSending - adds a formatted directive with a space-indented editor open', async () => {
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: ':- object(example).\n    run(X, L) :-\n        list::member(X, L).\n:- end_object.\n'
+    });
+    const editor = await vscode.window.showTextDocument(document);
 
-    const directive = (refactorProvider as any).formatUsesDirective('list', ['member/2']);
+    try {
+      editor.options = { tabSize: 4, insertSpaces: true };
+      const entityRange = new vscode.Range(0, 0, 3, document.lineAt(3).text.length);
+      await refactorProvider.useImplicitMessageSending(document, { entityName: 'list', entityRange });
 
-    assert.strictEqual(directive, '\t:- uses(list, [member/2]).');
+      assert.strictEqual(document.getText(), [
+        ':- object(example).',
+        '',
+        '\t:- uses(list, [',
+        '\t\tmember/2',
+        '\t]).',
+        '',
+        '    run(X, L) :-',
+        '        member(X, L).',
+        ':- end_object.',
+        ''
+      ].join('\n'));
+      assert.strictEqual(editor.options.insertSpaces, true);
+    } finally {
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    }
   });
 
-  test('formatUsesDirective - multiple indicators', () => {
-    const refactorProvider = new LogtalkRefactorProvider();
+  test('useImplicitMessageSending - merges and formats existing imports', async () => {
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: [
+        ':- object(example).',
+        '\t:- uses(list, [member/2]).',
+        '\trun(X, L) :- list::member(X, L), list::append([X], L, _).',
+        ':- end_object.',
+        ''
+      ].join('\n')
+    });
+    const entityRange = new vscode.Range(0, 0, 3, document.lineAt(3).text.length);
+    await refactorProvider.useImplicitMessageSending(document, { entityName: 'list', entityRange });
 
-    const directive = (refactorProvider as any).formatUsesDirective('list', ['append/3', 'member/2', 'reverse/2']);
-
-    const expectedLines = [
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      '',
       '\t:- uses(list, [',
-      '\t\tappend/3,',
-      '\t\tmember/2,',
-      '\t\treverse/2',
-      '\t]).'
-    ];
-    assert.strictEqual(directive, expectedLines.join('\n'));
+      '\t\tappend/3, member/2',
+      '\t]).',
+      '',
+      '\trun(X, L) :- member(X, L), append([X], L, _).',
+      ':- end_object.',
+      ''
+    ].join('\n'));
+  });
+
+  test('useImplicitMessageSending - counts multiline predicate and non-terminal arguments', async () => {
+    const body = [
+      '\trun(X, Result) :-',
+      '\t\tworker::process(',
+      '\t\t\tnode(X, [a, b]), % Ignore this parenthesis and comma: ),',
+      "\t\t\t'a,b)',",
+      '\t\t\tResult',
+      '\t\t), worker::ready.',
+      '\titem(T) -->',
+      '\t\tworker::token(',
+      '\t\t\tT',
+      '\t\t).'
+    ].join('\n');
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: `:- object(example).\n${body}\n:- end_object.\n`
+    });
+    const entityRange = new vscode.Range(0, 0, document.lineCount - 1, 0);
+    await refactorProvider.useImplicitMessageSending(document, { entityName: 'worker', entityRange });
+
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      '',
+      '\t:- uses(worker, [',
+      '\t\tprocess/3, ready/0, token//1',
+      '\t]).',
+      '',
+      body.replace(/worker::/g, ''),
+      ':- end_object.',
+      ''
+    ].join('\n'));
+  });
+
+  test('useImplicitMessageSending - skips variable sends while converting static sends', async () => {
+    const body = [
+      '\trun(Worker2, _worker_2, Ωworker_2, Goal2, _Goal2) :-',
+      '\t\tWorker2::do_task_9(a), _worker_2::do_task_9(b),',
+      '\t\tΩworker_2::do_task_9(c),',
+      '\t\tworker_2::Goal2, worker_2::_Goal2,',
+      '\t\tworker_2::do_task_9(d).'
+    ].join('\n');
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: `:- object(example).\n${body}\n:- end_object.\n`
+    });
+    const entityRange = new vscode.Range(0, 0, document.lineCount - 1, 0);
+    await refactorProvider.useImplicitMessageSending(document, { entityName: 'worker_2', entityRange });
+
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      '',
+      '\t:- uses(worker_2, [',
+      '\t\tdo_task_9/1',
+      '\t]).',
+      '',
+      body.replace('worker_2::do_task_9(d)', 'do_task_9(d)'),
+      ':- end_object.',
+      ''
+    ].join('\n'));
+  });
+
+  test('useImplicitMessageSending - offers and applies the refactoring for uuid(atom)', async () => {
+    const body = [
+      '\tmultipart_form_data_boundary(Boundary) :-',
+      '\t\tuuid(atom)::uuid_v4(UUID),',
+      "\t\tatom_concat('logtalk-form-data-', UUID, Boundary)."
+    ].join('\n');
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: `:- object(example).\n${body}\n:- end_object.\n`
+    });
+    const cancellation = new vscode.CancellationTokenSource();
+    try {
+      const actions = await refactorProvider.provideCodeActions(
+        document, new vscode.Selection(2, 3, 2, 3),
+        { diagnostics: [], only: vscode.CodeActionKind.Refactor, triggerKind: vscode.CodeActionTriggerKind.Invoke },
+        cancellation.token
+      );
+      const action = actions.find(item => item.command?.command === 'logtalk.refactor.useImplicitMessageSending');
+      assert.ok(action, 'Expected refactoring on the uuid functor');
+      await refactorProvider.useImplicitMessageSending(document, action.command.arguments[1]);
+    } finally {
+      cancellation.dispose();
+    }
+
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      '',
+      '\t:- uses(uuid(atom), [',
+      '\t\tuuid_v4/1',
+      '\t]).',
+      '',
+      body.replace('uuid(atom)::', ''),
+      ':- end_object.',
+      ''
+    ].join('\n'));
+  });
+
+  test('useImplicitMessageSending - merges imports for the matching ground parametric receiver', async () => {
+    const body = [
+      '\trun(Kind, Goal, A, B) :-',
+      "\t\tcodec(config(['A B']),2)::encode(A, B),",
+      "\t\tcodec( config(['A B']),",
+      '\t\t\t2 )::decode(B, A),',
+      "\t\tcodec(config(['AB']),2)::encode(A, B),",
+      "\t\tcodec(config(['A B']),3)::encode(A, B),",
+      "\t\tcodec(config(['A B']),2)::Goal,",
+      '\t\tcodec(config([Kind]),2)::encode(A, B),',
+      '\t\tcodec( % A comment inside the receiver must be preserved.',
+      "\t\t\tconfig(['A B']),2)::encode(A, B),",
+      '\t\tcodec(config([_]),2)::encode(A, B).'
+    ].join('\n');
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: [
+        ':- object(example).',
+        "\t:- uses(codec( config(['A B']), 3 ), [other/0]).",
+        "\t:- uses(codec( config(['A B']), 2 ), [test/1 as check/1]).",
+        body,
+        ':- end_object.',
+        ''
+      ].join('\n')
+    });
+    const provider = refactorProvider as any;
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(10, 4, 10, 4)), null);
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(11, 4, 11, 4)), null);
+    assert.strictEqual(provider.detectExplicitMessageSending(document, new vscode.Selection(13, 4, 13, 4)), null);
+    const action = provider.detectExplicitMessageSending(document, new vscode.Selection(4, 2, 4, 7));
+    assert.strictEqual(action?.entityName, "codec(config(['A B']),2)");
+    await refactorProvider.useImplicitMessageSending(document, action);
+
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      "\t:- uses(codec( config(['A B']), 3 ), [other/0]).",
+      '',
+      "\t:- uses(codec(config(['A B']),2), [",
+      '\t\tdecode/2, encode/2, test/1 as check/1',
+      '\t]).',
+      '',
+      body.replace("codec(config(['A B']),2)::encode", 'encode')
+        .replace("codec( config(['A B']),\n\t\t\t2 )::decode", 'decode'),
+      ':- end_object.',
+      ''
+    ].join('\n'));
+  });
+
+  test('useImplicitMessageSending - preserves as aliases when merging uses/2 imports', async () => {
+    const document = await vscode.workspace.openTextDocument({
+      language: 'logtalk',
+      content: [
+        ':- object(example).',
+        '\t:- uses(',
+        '\t\tlist, [',
+        '\t\ttoken//1 as item//1,',
+        '\t\tmember/2 as',
+        '\t\t\tcontains/2,',
+        '\t\tappend([X], L, Z) as prepend(X, L, Z)',
+        '\t]).',
+        '\trun(X, L) :- contains(X, L), list::member(X, L), list::reverse(L, _).',
+        ':- end_object.',
+        ''
+      ].join('\n')
+    });
+    const entityRange = new vscode.Range(0, 0, document.lineCount - 1, 0);
+    await refactorProvider.useImplicitMessageSending(document, { entityName: 'list', entityRange });
+
+    assert.strictEqual(document.getText(), [
+      ':- object(example).',
+      '',
+      '\t:- uses(list, [',
+      '\t\tappend([X], L, Z) as prepend(X, L, Z), member/2, member/2 as contains/2, reverse/2, token//1 as item//1',
+      '\t]).',
+      '',
+      '\trun(X, L) :- contains(X, L), member(X, L), reverse(L, _).',
+      ':- end_object.',
+      ''
+    ].join('\n'));
   });
 
   test('extractIndicatorsFromUsesDirective - single-line directive', () => {
@@ -653,7 +914,7 @@ suite('LogtalkRefactorProvider Test Suite', () => {
       }
     } as vscode.TextDocument;
 
-    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 0);
+    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 0, 'list');
 
     assert.strictEqual(indicators.length, 2);
     assert.ok(indicators.includes('member/2'));
@@ -676,7 +937,7 @@ suite('LogtalkRefactorProvider Test Suite', () => {
       }
     } as vscode.TextDocument;
 
-    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 4);
+    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 4, 'list');
 
     assert.strictEqual(indicators.length, 3);
     assert.ok(indicators.includes('member/2'));
@@ -696,7 +957,7 @@ suite('LogtalkRefactorProvider Test Suite', () => {
       }
     } as vscode.TextDocument;
 
-    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 0);
+    const indicators = (refactorProvider as any).extractIndicatorsFromUsesDirective(mockDocument, 0, 0, 'parser');
 
     assert.strictEqual(indicators.length, 3);
     assert.ok(indicators.includes('digit//1'));

@@ -78,18 +78,16 @@ export class PredicateUtils {
    * Get the range (start and end line) of a clause starting at the given line
    * Supports both facts and rules, including multi-line clauses
    */
-  static getClauseRange(doc: TextDocument, startLine: number): { start: number; end: number } {
-    const totalLines = doc.lineCount;
+  static getClauseRange(doc: TextDocument, startLine: number, lastLine = doc.lineCount - 1): { start: number; end: number } {
     let endLine = startLine;
 
     // Find the end of the clause by looking for the terminating period
     // Handle both facts (predicate(...). ) and rules (predicate(...) :- body.)
-    for (let lineNum = startLine; lineNum < totalLines; lineNum++) {
-      const lineText = doc.lineAt(lineNum).text;
+    for (let lineNum = startLine; lineNum <= lastLine; lineNum++) {
+      const code = ArgumentUtils.stripLineComment(doc.lineAt(lineNum).text);
 
-      // Check if this line contains a period that terminates the clause
-      // Match period followed by optional whitespace and optional line comment
-      if (/\.\s*(?:%.*)?$/.test(lineText)) {
+      // Check for a terminating period before any line comment.
+      if (code.trimEnd().endsWith('.')) {
         endLine = lineNum;
         break;
       }

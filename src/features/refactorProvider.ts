@@ -28,6 +28,7 @@ import { LogtalkDeclarationProvider } from "./declarationProvider";
 import { LogtalkDefinitionProvider } from "./definitionProvider";
 import { LogtalkImplementationProvider } from "./implementationProvider";
 import { LogtalkReferenceProvider } from "./referenceProvider";
+import { LogtalkDocumentFormattingEditProvider } from "./documentFormattingEditProvider";
 import { LogtalkDocumentRangeFormattingEditProvider } from "./documentRangeFormattingEditProvider";
 import { SymbolUtils, PatternSets, SymbolRegexes } from "../utils/symbols";
 import LogtalkTerminal from "./terminal";
@@ -40,12 +41,34 @@ interface EntityTypeOption extends QuickPickItem {
   endDirective: string;
 }
 
+const unquotedAtom = /[a-z]\w*/;
+const identifierContinue = '\\p{ID_Continue}';
+const messageAtom = `${unquotedAtom.source}(?!${identifierContinue})`;
+const messageStartPattern = new RegExp(`^\\s*::\\s*(${messageAtom})`, 'u');
+const quotedValue = String.raw`0'(?:\\[^\r\n]|[^\r\n])|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|\x60(?:\\[\s\S]|[^\x60\\])*\x60`;
+const sourceComment = String.raw`%[^\r\n]*|\/\*[\s\S]*?\*\/`;
+const receiverFunctorPattern = new RegExp(`^${unquotedAtom.source}(?=\\(|$)`);
+const variableStartPattern = new RegExp('^[_\\p{Lu}\\p{Lt}]', 'u');
+const receiverTokens = new RegExp(
+  `${quotedValue}|(${sourceComment})|(${identifierContinue}+)|\\s*(,)\\s*|([([{])\\s*|\\s*([)\\]}])|\\s+`, 'gu'
+);
+
+interface ExplicitMessageSend {
+  receiver: string;
+  receiverStart: number;
+  receiverEnd: number;
+  functorEnd: number;
+  messageStart: number;
+  messageName: string;
+}
+
 export class LogtalkRefactorProvider implements CodeActionProvider {
   private logger = getLogger();
   private declarationProvider = new LogtalkDeclarationProvider();
   private definitionProvider = new LogtalkDefinitionProvider();
   private implementationProvider = new LogtalkImplementationProvider();
   private referenceProvider = new LogtalkReferenceProvider();
+  private documentFormatter = new LogtalkDocumentFormattingEditProvider();
   private rangeFormatter = new LogtalkDocumentRangeFormattingEditProvider();
 
   public async provideCodeActions(
@@ -845,9 +868,6 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
    * Replaces explicit message sending (Entity::Message) with implicit message sending
    * by adding a uses/2 directive and removing the Entity:: prefix.
    *
-   * If the position is in a grammar rule, only grammar rules are refactored.
-   * If the position is in a clause, only clauses are refactored.
-   *
    * @param document The text document
    * @param messageSendingInfo Info about the explicit message sending
    */
@@ -884,10 +904,6 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
         return;
       }
 
-      // Remove duplicates and sort
-      const uniqueIndicators = [...new Set(indicators)].sort();
-      this.logger.debug(`Unique indicators: ${uniqueIndicators.join(', ')}`);
-
       // Find the entity opening directive line
       const entityOpeningLine = entityRange.start.line;
 
@@ -897,72 +913,39 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
       // Create workspace edit
       const edit = new WorkspaceEdit();
 
-      // Sort occurrences by line number in descending order to apply from bottom to top
-      const sortedOccurrences = [...occurrences].sort((a, b) => {
-        if (a.line !== b.line) {
-          return b.line - a.line;
-        }
-        return b.startChar - a.startChar;
-      });
-
-      // Remove Entity:: prefixes from all occurrences (bottom to top)
-      for (const occurrence of sortedOccurrences) {
-        const prefixRange = new Range(
-          new Position(occurrence.line, occurrence.startChar),
-          new Position(occurrence.line, occurrence.startChar + entityName.length + 2) // +2 for ::
-        );
-        edit.delete(document.uri, prefixRange);
+      for (const occurrence of occurrences) {
+        edit.delete(document.uri, occurrence.prefixRange);
       }
 
-      let directiveStartLine: number;
-      let directiveEndLine: number;
+      const directiveStartLine = existingUsesDirective?.startLine ?? this.findInsertionPointAfterInfo(document, entityOpeningLine);
+      const nextLine = existingUsesDirective ? existingUsesDirective.endLine + 1 : directiveStartLine;
+      const allIndicators = [...new Set([...(existingUsesDirective?.indicators ?? []), ...indicators])].sort();
+      let usesDirective = this.documentFormatter.formatUses2DirectiveWithElements(document, entityName, allIndicators);
+
+      if (directiveStartLine > 0) {
+        const previousLine = document.lineAt(directiveStartLine - 1).text.trim();
+        if (previousLine && !previousLine.startsWith('%') && !previousLine.endsWith('*/')) {
+          usesDirective = '\n' + usesDirective;
+        }
+      }
+      if (nextLine < document.lineCount && document.lineAt(nextLine).text.trim()) {
+        usesDirective += '\n';
+      }
 
       if (existingUsesDirective) {
-        // Merge new indicators with existing ones, removing duplicates
-        const allIndicators = [...new Set([...existingUsesDirective.indicators, ...uniqueIndicators])].sort();
-        const updatedDirective = this.formatUsesDirective(entityName, allIndicators);
-
-        // Replace the existing directive
         const existingRange = new Range(
           new Position(existingUsesDirective.startLine, 0),
           new Position(existingUsesDirective.endLine, document.lineAt(existingUsesDirective.endLine).text.length)
         );
-        edit.replace(document.uri, existingRange, updatedDirective);
-
-        directiveStartLine = existingUsesDirective.startLine;
-        directiveEndLine = existingUsesDirective.startLine + updatedDirective.split('\n').length - 1;
-
+        edit.replace(document.uri, existingRange, usesDirective);
         this.logger.debug(`Updated existing uses/2 directive with ${allIndicators.length} indicators`);
       } else {
-        // Find insertion point after entity opening and all directives
-        const insertionLine = this.findInsertionPointAfterInfo(document, entityOpeningLine);
-
-        // Create the uses/2 directive
-        const usesDirective = this.formatUsesDirective(entityName, uniqueIndicators);
-
-        // Insert the uses/2 directive
-        const insertPosition = new Position(insertionLine, 0);
-        edit.insert(document.uri, insertPosition, usesDirective + '\n');
-
-        directiveStartLine = insertionLine;
-        directiveEndLine = insertionLine + usesDirective.split('\n').length - 1;
-
-        this.logger.debug(`Inserted new uses/2 directive with ${uniqueIndicators.length} indicators`);
+        edit.insert(document.uri, new Position(directiveStartLine, 0), usesDirective + '\n');
+        this.logger.debug(`Inserted new uses/2 directive with ${allIndicators.length} indicators`);
       }
 
       const success = await workspace.applyEdit(edit);
       if (success) {
-        // Format the uses/2 directive by selecting it and formatting
-        const editor = window.activeTextEditor;
-        if (editor && editor.document === document) {
-          const directiveRange = new Range(
-            new Position(directiveStartLine, 0),
-            new Position(directiveEndLine, document.lineAt(directiveEndLine).text.length)
-          );
-          editor.selection = new Selection(directiveRange.start, directiveRange.end);
-          await this.rangeFormatter.formatDocumentRangeWithIndentationConversion();
-        }
-
         this.logger.info(`Successfully converted ${occurrences.length} explicit message sends to implicit`);
         window.showInformationMessage(
           `Converted ${occurrences.length} message sending goal${occurrences.length > 1 ? 's' : ''}.`
@@ -982,98 +965,151 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
    * @param document The text document
    * @param entityName The entity name to search for
    * @param entityRange The range of the entity
-   * @returns Array of occurrence info (line, startChar, message text, and whether it's in a grammar rule)
+   * @returns The prefix range, message text, and grammar rule flag for each occurrence
    */
   private findExplicitMessageSendingOccurrences(
     document: TextDocument,
     entityName: string,
     entityRange: Range
-  ): Array<{ line: number; startChar: number; messageText: string; isInGrammarRule: boolean }> {
-    const occurrences: Array<{ line: number; startChar: number; messageText: string; isInGrammarRule: boolean }> = [];
+  ): Array<{ prefixRange: Range; messageText: string; isInGrammarRule: boolean }> {
+    const receiver = this.normalizeGroundReceiver(entityName);
+    if (!receiver) {
+      return [];
+    }
+    const occurrences: Array<{ prefixRange: Range; messageText: string; isInGrammarRule: boolean }> = [];
 
-    // Regex to match Entity::Message pattern - captures the message name (we'll find args separately)
-    const entityPattern = new RegExp(
-      `\\b${entityName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}::(\\w+)`,
-      'g'
-    );
-
-    // Find all terms (clauses or grammar rules) in the entity range
+    // Walk terms in source order. Looking backwards from a continuation line
+    // can rediscover a term whose computed end is already behind us.
     let lineNum = entityRange.start.line;
     while (lineNum <= entityRange.end.line) {
-      const lineText = document.lineAt(lineNum).text.trim();
+      const termStartLine = lineNum;
+      const lineText = ArgumentUtils.stripLineComment(document.lineAt(termStartLine).text).trim();
 
-      // Skip empty lines, comments, and directives
-      if (lineText === '' || lineText.startsWith('%') || lineText.startsWith(':-')) {
+      if (lineText === '') {
         lineNum++;
         continue;
       }
 
-      // Find the start of this term
-      const termStartLine = Utils.findTermStart(document, lineNum);
-      if (termStartLine === null || termStartLine < entityRange.start.line) {
-        lineNum++;
-        continue;
-      }
-
-      // Get the clause/rule range using the utility method
-      const clauseRange = PredicateUtils.getClauseRange(document, termStartLine);
-      const termEndLine = clauseRange.end;
-
-      // Get the full term text
-      const termText = this.collectTermText(document, termStartLine, termEndLine);
-
-      // Check if this term is a grammar rule (contains -->) or clause (contains :-)
-      const termIsGrammarRule = termText.includes('-->');
-      const termIsClause = termText.includes(':-') && !termIsGrammarRule;
-
-      // Skip if term is neither a clause nor a grammar rule (e.g., a fact)
-      if (!termIsGrammarRule && !termIsClause) {
-        lineNum = termEndLine + 1;
-        continue;
-      }
-
-      // Find the body start (after :- or -->)
-      const bodyOperator = termIsGrammarRule ? '-->' : ':-';
-      const bodyStartLine = this.findBodyStartLine(document, termStartLine, termEndLine, bodyOperator);
-      if (bodyStartLine === null) {
-        lineNum = termEndLine + 1;
-        continue;
-      }
-
-      // Search for Entity:: occurrences in the body
-      for (let bodyLine = bodyStartLine; bodyLine <= termEndLine; bodyLine++) {
-        const fullLineText = document.lineAt(bodyLine).text;
-
-        let match: RegExpExecArray | null;
-        entityPattern.lastIndex = 0;
-        while ((match = entityPattern.exec(fullLineText)) !== null) {
-          const messageName = match[1];
-          const messageNameEndPos = match.index + match[0].length;
-
-          // Check if there are arguments after the message name
-          let messageText = messageName;
-          if (messageNameEndPos < fullLineText.length && fullLineText[messageNameEndPos] === '(') {
-            const closeParenPos = ArgumentUtils.findMatchingCloseParen(fullLineText, messageNameEndPos);
-            if (closeParenPos !== -1) {
-              // Include the full message with arguments
-              messageText = fullLineText.substring(match.index + match[0].length - messageName.length, closeParenPos + 1);
-            }
-          }
-
-          occurrences.push({
-            line: bodyLine,
-            startChar: match.index,
-            messageText: messageText,  // The message name with optional arguments
-            isInGrammarRule: termIsGrammarRule
-          });
-        }
-      }
-
-      // Move to next term
+      const termEndLine = PredicateUtils.getClauseRange(document, termStartLine, entityRange.end.line).end;
       lineNum = termEndLine + 1;
+
+      if (lineText.startsWith(':-')) {
+        continue;
+      }
+
+      const termLines = this.collectTermLines(document, termStartLine, termEndLine, true);
+      const termText = termLines.join('\n');
+      const bodyOperator = /:-|-->/.exec(termText);
+      if (!bodyOperator) {
+        continue;
+      }
+      const termIsGrammarRule = bodyOperator[0] === '-->';
+      const bodyStart = bodyOperator.index + bodyOperator[0].length;
+
+      let lineIndex = 0;
+      let lineOffset = 0;
+      const positionAt = (offset: number): Position => {
+        while (offset > lineOffset + termLines[lineIndex].length) {
+          lineOffset += termLines[lineIndex].length + 1;
+          lineIndex++;
+        }
+        return new Position(termStartLine + lineIndex, offset - lineOffset);
+      };
+
+      for (const send of this.findExplicitMessageSends(termText, bodyStart)) {
+        if (send.receiver !== receiver) {
+          continue;
+        }
+
+        const messageNameEnd = send.messageStart + send.messageName.length;
+        let messageText = send.messageName;
+        if (termText[messageNameEnd] === '(') {
+          const closeParen = ArgumentUtils.findMatchingCloseParen(termText, messageNameEnd);
+          if (closeParen === -1) {
+            continue;
+          }
+          messageText = termText.slice(send.messageStart, closeParen + 1).split('\n')
+            .map(ArgumentUtils.stripLineComment).join('\n');
+        }
+
+        occurrences.push({
+          prefixRange: new Range(positionAt(send.receiverStart), positionAt(send.messageStart)),
+          messageText,
+          isInGrammarRule: termIsGrammarRule
+        });
+      }
     }
 
     return occurrences;
+  }
+
+  private *findExplicitMessageSends(text: string, bodyStart: number): IterableIterator<ExplicitMessageSend> {
+    if (text.indexOf('::', bodyStart) === -1) {
+      return;
+    }
+
+    // Skip literals and comments when looking for receiver functors.
+    const candidates = new RegExp(
+      `${quotedValue}|${sourceComment}|(?<!${identifierContinue})(${unquotedAtom.source})(?=\\(|\\s*::)`, 'gu'
+    );
+    candidates.lastIndex = bodyStart;
+    let match: RegExpExecArray | null;
+    while ((match = candidates.exec(text)) !== null) {
+      if (!match[1]) {
+        continue;
+      }
+
+      const functorEnd = candidates.lastIndex;
+      const receiverEnd = text[functorEnd] === '('
+        ? ArgumentUtils.findMatchingCloseParen(text, functorEnd) + 1
+        : functorEnd;
+      if (receiverEnd === 0) {
+        continue;
+      }
+
+      const message = messageStartPattern.exec(text.slice(receiverEnd));
+      if (!message) {
+        continue;
+      }
+      candidates.lastIndex = receiverEnd;
+
+      const receiver = this.normalizeGroundReceiver(text.slice(match.index, receiverEnd));
+      if (receiver) {
+        yield {
+          receiver,
+          receiverStart: match.index,
+          receiverEnd,
+          functorEnd,
+          messageStart: receiverEnd + message[0].length - message[1].length,
+          messageName: message[1]
+        };
+      }
+    }
+  }
+
+  private normalizeGroundReceiver(receiver: string): string | null {
+    const functor = receiverFunctorPattern.exec(receiver);
+    if (!functor) {
+      return null;
+    }
+    const openParen = functor[0].length;
+    if (openParen === receiver.length) {
+      return receiver;
+    }
+    if (ArgumentUtils.findMatchingCloseParen(receiver, openParen) !== receiver.length - 1) {
+      return null;
+    }
+
+    // Normalize layout around delimiters without changing quoted parameter
+    // values. A receiver with a variable cannot be moved into a uses directive.
+    let supported = true;
+    const normalized = receiver.replace(receiverTokens, (token, comment, identifier, comma, open, close) => {
+      if (comment || (identifier && variableStartPattern.test(identifier))) {
+        supported = false;
+      }
+      return comma ?? open ?? close ?? (token.trim() ? token : ' ');
+    });
+    return supported ? normalized : null;
   }
 
   /**
@@ -1085,7 +1121,7 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
    * @returns Array of indicators (e.g., ["foo/2", "bar//1"])
    */
   private extractMessageIndicators(
-    occurrences: Array<{ line: number; startChar: number; messageText: string; isInGrammarRule: boolean }>
+    occurrences: Array<{ messageText: string; isInGrammarRule: boolean }>
   ): string[] {
     const indicators: string[] = [];
 
@@ -1124,30 +1160,6 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
   }
 
   /**
-   * Format a uses/2 directive with the given entity name and indicators.
-   *
-   * @param entityName The entity name
-   * @param indicators The list of predicate/non-terminal indicators
-   * @returns The formatted uses/2 directive string
-   */
-  private formatUsesDirective(entityName: string, indicators: string[]): string {
-    // Format as: :- uses(entity, [indicator1, indicator2, ...]).
-    // For multiple indicators, put each on its own line
-    if (indicators.length === 1) {
-      return `\t:- uses(${entityName}, [${indicators[0]}]).`;
-    }
-
-    const lines: string[] = [];
-    lines.push(`\t:- uses(${entityName}, [`);
-    for (let i = 0; i < indicators.length; i++) {
-      const isLast = i === indicators.length - 1;
-      lines.push(`\t\t${indicators[i]}${isLast ? '' : ','}`);
-    }
-    lines.push(`\t]).`);
-    return lines.join('\n');
-  }
-
-  /**
    * Find an existing uses/2 directive for the given entity within the entity range.
    * Searches the entire entity range since uses/2 directives can appear anywhere.
    *
@@ -1161,105 +1173,54 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
     entityName: string,
     entityRange: Range
   ): { startLine: number; endLine: number; indicators: string[] } | null {
-    // Pattern to match the start of a uses/2 directive for this entity
-    const usesPattern = new RegExp(`^\\s*:-\\s*uses\\(\\s*${entityName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*,`);
-
     let lineNum = entityRange.start.line + 1;
     while (lineNum <= entityRange.end.line) {
-      const lineText = document.lineAt(lineNum).text;
-      const trimmedText = lineText.trim();
-
-      // Skip empty lines and comments
-      if (trimmedText === '' || trimmedText.startsWith('%')) {
+      const trimmedText = document.lineAt(lineNum).text.trim();
+      if (!trimmedText.startsWith(':-')) {
         lineNum++;
         continue;
       }
 
-      // Check if this is a uses/2 directive for our entity
-      if (usesPattern.test(lineText)) {
-        // Found it! Get the full directive range
-        const directiveRange = PredicateUtils.getDirectiveRange(document, lineNum);
-        const startLine = directiveRange.start;
-        const endLine = directiveRange.end;
-
-        // Extract existing indicators from the directive
-        const indicators = this.extractIndicatorsFromUsesDirective(document, startLine, endLine);
-
-        return { startLine, endLine, indicators };
+      const { start: startLine, end: endLine } = PredicateUtils.getDirectiveRange(document, lineNum);
+      if (/^:-\s*uses\(/.test(trimmedText) && endLine <= entityRange.end.line) {
+        const indicators = this.extractIndicatorsFromUsesDirective(document, startLine, endLine, entityName);
+        if (indicators) {
+          return { startLine, endLine, indicators };
+        }
       }
-
-      // Skip to next line (or skip multi-line directives)
-      if (trimmedText.startsWith(':-')) {
-        const directiveRange = PredicateUtils.getDirectiveRange(document, lineNum);
-        lineNum = directiveRange.end + 1;
-      } else {
-        lineNum++;
-      }
+      lineNum = endLine + 1;
     }
 
     return null;
   }
 
   /**
-   * Extract indicators from an existing uses/2 directive.
+   * Read complete import entries, including any aliases, for the selected receiver.
    *
    * @param document The text document
    * @param startLine Start line of the directive
    * @param endLine End line of the directive
-   * @returns Array of indicator strings (e.g., ["foo/2", "bar//1"])
+   * @param entityName The selected receiver
+   * @returns The entries, or null if the directive does not import from this receiver
    */
   private extractIndicatorsFromUsesDirective(
     document: TextDocument,
     startLine: number,
-    endLine: number
-  ): string[] {
-    const indicators: string[] = [];
-
-    // Collect all text from the directive
-    let directiveText = '';
-    for (let i = startLine; i <= endLine; i++) {
-      directiveText += document.lineAt(i).text + '\n';
+    endLine: number,
+    entityName: string
+  ): string[] | null {
+    const directiveText = this.collectTermLines(document, startLine, endLine).map(line => line.trim()).join(' ');
+    const directiveMatch = /^:-\s*uses\((.*)\)\s*\.$/.exec(directiveText);
+    if (!directiveMatch) {
+      return null;
     }
 
-    // Find the list content between [ and ]
-    const listMatch = directiveText.match(/\[\s*([\s\S]*?)\s*\]/);
-    if (!listMatch) {
-      return indicators;
+    const args = ArgumentUtils.parseArguments(directiveMatch[1]);
+    if (args.length !== 2 || this.normalizeGroundReceiver(args[0]) !== entityName ||
+        !args[1].startsWith('[') || !args[1].endsWith(']')) {
+      return null;
     }
-
-    const listContent = listMatch[1];
-
-    // Split by comma, handling both / and // indicators
-    // Pattern matches: functor/arity or functor//arity
-    const indicatorPattern = /\b([a-z_][a-zA-Z0-9_]*)\/\/?\d+/g;
-    let match: RegExpExecArray | null;
-    while ((match = indicatorPattern.exec(listContent)) !== null) {
-      indicators.push(match[0]);
-    }
-
-    return indicators;
-  }
-
-  /**
-   * Find the line where the body of a clause/rule starts.
-   *
-   * @param document The text document
-   * @param termStartLine The start line of the term
-   * @param termEndLine The end line of the term
-   * @param operator The operator to look for (':-' or '-->')
-   * @returns The line number where the body starts, or null if not found
-   */
-  private findBodyStartLine(document: TextDocument, termStartLine: number, termEndLine: number, operator: string): number | null {
-    for (let lineNum = termStartLine; lineNum <= termEndLine; lineNum++) {
-      const lineText = document.lineAt(lineNum).text;
-      const operatorIndex = lineText.indexOf(operator);
-      if (operatorIndex !== -1) {
-        // Body starts on this line, after the operator
-        return lineNum;
-      }
-    }
-
-    return null;
+    return ArgumentUtils.parseArguments(args[1].slice(1, -1));
   }
 
   /**
@@ -4784,8 +4745,7 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
 
   /**
    * Detect if the selection is on an entity name in an explicit message sending goal (Entity::Message).
-   * The selection must be exactly on the entity name followed by ::.
-   * Returns entity name and the entity range.
+   * The selection must be on a ground receiver of a message with an atom functor.
    *
    * @param document The text document
    * @param selection The current selection
@@ -4795,109 +4755,53 @@ export class LogtalkRefactorProvider implements CodeActionProvider {
     entityName: string;
     entityRange: Range;
   } | null {
-    let entityName: string;
-
-    if (selection.isEmpty) {
-      // Cursor is positioned without selection - find the word at cursor
-      const position = selection.active;
-      const lineText = document.lineAt(position.line).text;
-
-      // Find the start of the word at cursor
-      let wordStart = position.character;
-      while (wordStart > 0 && /[a-zA-Z0-9_]/.test(lineText[wordStart - 1])) {
-        wordStart--;
-      }
-
-      // Find the end of the word at cursor
-      let wordEnd = position.character;
-      while (wordEnd < lineText.length && /[a-zA-Z0-9_]/.test(lineText[wordEnd])) {
-        wordEnd++;
-      }
-
-      // Extract the word
-      const word = lineText.substring(wordStart, wordEnd);
-
-      // Check if it's a valid atom (lowercase identifier)
-      if (!/^[a-z][a-zA-Z0-9_]*$/.test(word)) {
-        return null;
-      }
-
-      // Check if :: immediately follows the word
-      const textAfterWord = lineText.substring(wordEnd);
-      if (!textAfterWord.startsWith('::')) {
-        return null;
-      }
-
-      entityName = word;
-    } else {
-      // User has selected text - validate the selection
-      const selectedText = document.getText(selection);
-
-      // Check if the selected text is an atom (lowercase identifier)
-      if (!/^[a-z][a-zA-Z0-9_]*$/.test(selectedText)) {
-        return null;
-      }
-
-      // Get text after the selection to check for ::
-      const lineText = document.lineAt(selection.end.line).text;
-      const textAfterSelection = lineText.substring(selection.end.character);
-
-      // Check if :: immediately follows the selection
-      if (!textAfterSelection.startsWith('::')) {
-        return null;
-      }
-
-      entityName = selectedText;
-    }
-
-    // Get the entity range containing the position
-    const entityRange = Utils.getEntityRange(document, selection.start);
-    if (!entityRange) {
-      return null;
-    }
-
-    // Check if we're inside a directive (not in a clause or rule)
-    if (this.isSelectionInDirective(document, selection)) {
-      return null;
-    }
-
-    // Check that we're in a clause or grammar rule (not a fact)
     const termStartLine = Utils.findTermStart(document, selection.start.line);
-    if (termStartLine === null) {
+    if (termStartLine === null || document.lineAt(termStartLine).text.trimStart().startsWith(':-')) {
       return null;
     }
 
-    const termText = this.collectTermText(document, termStartLine);
-    if (!termText.includes(':-') && !termText.includes('-->')) {
-      // This is a fact, not a rule - no body to refactor
+    const termEndLine = PredicateUtils.getClauseRange(document, termStartLine).end;
+    if (selection.end.line > termEndLine) {
+      return null;
+    }
+    const termLines = this.collectTermLines(document, termStartLine, termEndLine, true);
+    const termText = termLines.join('\n');
+    const bodyOperator = /:-|-->/.exec(termText);
+    if (!bodyOperator || selection.start.character > termLines[selection.start.line - termStartLine].length ||
+        selection.end.character > termLines[selection.end.line - termStartLine].length) {
       return null;
     }
 
-    return {
-      entityName,
-      entityRange
-    };
+    const offsetAt = (position: Position): number =>
+      termLines.slice(0, position.line - termStartLine).reduce((offset, line) => offset + line.length + 1, position.character);
+    const selectionStart = offsetAt(selection.start);
+    const selectionEnd = offsetAt(selection.end);
+    const bodyStart = bodyOperator.index + bodyOperator[0].length;
+    for (const send of this.findExplicitMessageSends(termText, bodyStart)) {
+      const onReceiver = selection.isEmpty
+        ? selectionStart >= send.receiverStart && selectionStart <= send.receiverEnd
+        : selectionStart === send.receiverStart && (selectionEnd === send.functorEnd || selectionEnd === send.receiverEnd);
+      if (onReceiver) {
+        const entityRange = Utils.getEntityRange(document, selection.start);
+        return entityRange ? { entityName: send.receiver, entityRange } : null;
+      }
+    }
+
+    return null;
   }
 
   /**
-   * Collect the complete text of a term starting from a given line
-   * Uses PredicateUtils.getClauseRange to determine term boundaries.
-   *
-   * @param document The text document
-   * @param startLine The start line of the term
-   * @param endLine Optional end line (if already computed via getClauseRange)
-   * @returns The complete term text
+   * Remove trailing line comments. Keep their markers when matching message
+   * prefixes so a multiline edit cannot delete an intervening comment.
    */
-  private collectTermText(document: TextDocument, startLine: number, endLine?: number): string {
-    // Use provided endLine or compute it via getClauseRange
-    const termEndLine = endLine ?? PredicateUtils.getClauseRange(document, startLine).end;
-
-    let termText = '';
-    for (let lineNum = startLine; lineNum <= termEndLine; lineNum++) {
-      termText += document.lineAt(lineNum).text + ' ';
+  private collectTermLines(document: TextDocument, startLine: number, endLine: number, keepCommentMarkers = false): string[] {
+    const lines: string[] = [];
+    for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
+      const text = document.lineAt(lineNum).text;
+      const code = ArgumentUtils.stripLineComment(text);
+      lines.push(keepCommentMarkers && code.length < text.length ? code + '%' : code);
     }
-
-    return termText.trim();
+    return lines;
   }
 
   /**
